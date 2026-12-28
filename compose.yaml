@@ -1,0 +1,262 @@
+name: vordb-local
+
+services:
+  arcadedb:
+    image: arcadedata/arcadedb:26.11.1
+    restart: "no"
+    init: true
+    environment:
+      ARCADEDB_SETTINGS: >-
+        -Darcadedb.server.rootPassword=${ARCADEDB_ROOT_PASSWORD}
+        -Darcadedb.server.apiTokenRequireSecureTransport=false
+        -Darcadedb.indexCompactionRAM=128
+        -Darcadedb.maxPageRAM=512
+    ports:
+      - "127.0.0.1:2480:2480"
+    volumes:
+      - arcadedb-config:/home/arcadedb/config
+      - arcadedb-databases:/home/arcadedb/databases
+      - arcadedb-backups:/home/arcadedb/backups
+      - arcadedb-log:/home/arcadedb/log
+      - arcadedb-replication:/home/arcadedb/replication
+    mem_limit: 4g
+    cpus: 2.0
+
+  rustfs:
+    image: rustfs/rustfs:1.0.7
+    restart: "no"
+    init: true
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_OBS_LOGGER_LEVEL: error
+      RUSTFS_OBS_LOG_DIRECTORY: /var/log/rustfs/
+    command:
+      - /data
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - rustfs-data:/data
+      - rustfs-logs:/var/log/rustfs
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -q
+        - --spider
+        - http://127.0.0.1:9001/rustfs/console/health/ready
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    mem_limit: 1024m
+    cpus: 2.0
+
+  spark-connect:
+    image: apache/spark:4.1.4-scala2.13-java17-python3-ubuntu
+    profiles:
+      - spark
+    restart: "no"
+    init: true
+    entrypoint:
+      - /opt/spark/sbin/start-connect-server.sh
+    command:
+      - --master
+      - local[2]
+      - --driver-memory
+      - ${SPARK_DRIVER_MEMORY:-3g}
+      - --packages
+      - org.apache.sedona:sedona-spark-shaded-4.1_2.13:1.9.1,org.datasyslab:geotools-wrapper:1.9.1-33.5,org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0,org.apache.iceberg:iceberg-aws-bundle:1.12.0,org.apache.hadoop:hadoop-aws:3.4.2
+      - --conf
+      - spark.serializer=org.apache.spark.serializer.KryoSerializer
+      - --conf
+      - spark.kryo.registrator=org.apache.sedona.core.serde.SedonaKryoRegistrator
+      - --conf
+      - spark.sql.extensions=org.apache.sedona.sql.SedonaSqlExtensions
+      - --conf
+      - spark.jars.ivy=/tmp/.ivy2
+      - --conf
+      - spark.hadoop.fs.s3a.endpoint=http://rustfs:9000
+      - --conf
+      - spark.hadoop.fs.s3a.access.key=${RUSTFS_ACCESS_KEY}
+      - --conf
+      - spark.hadoop.fs.s3a.secret.key=${RUSTFS_SECRET_KEY}
+      - --conf
+      - spark.hadoop.fs.s3a.path.style.access=true
+      - --conf
+      - spark.hadoop.fs.s3a.connection.ssl.enabled=false
+      - --conf
+      - spark.hadoop.fs.s3a.aws.credentials.provider=org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider
+      # A catalog is application-wide in a Spark Connect server: session settings cannot register one.
+      - --conf
+      - spark.sql.catalog.vordb=org.apache.iceberg.spark.SparkCatalog
+      - --conf
+      - spark.sql.catalog.vordb.type=rest
+      - --conf
+      - spark.sql.catalog.vordb.uri=http://rustfs:9000/iceberg
+      - --conf
+      - spark.sql.catalog.vordb.warehouse=${RUSTFS_TABLE_BUCKET:-vordb}
+      - --conf
+      - spark.sql.catalog.vordb.io-impl=org.apache.iceberg.aws.s3.S3FileIO
+      - --conf
+      - spark.sql.catalog.vordb.rest.auth.type=sigv4
+      - --conf
+      - spark.sql.catalog.vordb.rest.signing-name=s3
+      - --conf
+      - spark.sql.catalog.vordb.rest.signing-region=us-east-1
+      - --conf
+      - spark.sql.catalog.vordb.rest.access-key-id=${RUSTFS_ACCESS_KEY}
+      - --conf
+      - spark.sql.catalog.vordb.rest.secret-access-key=${RUSTFS_SECRET_KEY}
+      - --conf
+      - spark.sql.catalog.vordb.s3.endpoint=http://rustfs:9000
+      - --conf
+      - spark.sql.catalog.vordb.s3.path-style-access=true
+      - --conf
+      - spark.sql.catalog.vordb.s3.access-key-id=${RUSTFS_ACCESS_KEY}
+      - --conf
+      - spark.sql.catalog.vordb.s3.secret-access-key=${RUSTFS_SECRET_KEY}
+      - --conf
+      - spark.sql.catalog.vordb.client.region=us-east-1
+      - --conf
+      - spark.ui.port=4040
+      # Host swap or VM stalls can pause the local driver executor for minutes.
+      # Keep the driver endpoint alive instead of expiring it after 120 s.
+      - --conf
+      - spark.executor.heartbeatInterval=30s
+      - --conf
+      - spark.network.timeout=900s
+    environment:
+      HOME: /tmp
+      SPARK_NO_DAEMONIZE: "1"
+      SPARK_LOCAL_IP: spark-connect
+    ports:
+      - "127.0.0.1:15002:15002"
+      - "127.0.0.1:15002:15002"
+      - "127.0.0.1:4040:4040"
+
+    mem_limit: ${SPARK_MEM_LIMIT:-4500m}
+    cpus: 2.0
+
+  infisical:
+    image: infisical/infisical:v0.167.23
+    profiles:
+      - infisical
+    restart: "no"
+    init: true
+    depends_on:
+      infisical-db:
+        condition: service_healthy
+      infisical-redis:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      SITE_URL: http://127.0.0.1:8080
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      AUTH_SECRET: ${AUTH_SECRET}
+      INSTANCE_SETUP_TOKEN: ${INSTANCE_SETUP_TOKEN}
+      DB_CONNECTION_URI: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@infisical-db:5432/${POSTGRES_DB}
+      REDIS_URL: redis://infisical-redis:6379
+      TELEMETRY_ENABLED: "false"
+    ports:
+      - "127.0.0.1:8080:8080"
+    mem_limit: 2g
+    cpus: 2.0
+
+  infisical-db:
+    image: postgres:14-alpine
+    profiles:
+      - infisical
+    restart: "no"
+    init: true
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - infisical-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    mem_limit: 768m
+    cpus: 1.0
+
+  infisical-redis:
+    image: redis:7-alpine
+    profiles:
+      - infisical
+    restart: "no"
+    init: true
+    user: "${VORDB_HOST_UID:-1000}:${VORDB_HOST_GID:-1000}"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+    volumes:
+      - infisical-redis-data:/data
+    mem_limit: 256m
+    cpus: 1.0
+
+volumes:
+  rustfs-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /Volumes/VORDB/rustfs/data
+  rustfs-logs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /Volumes/VORDB/rustfs/logs
+  infisical-postgres-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /Volumes/VORDB/infisical/postgres
+  infisical-redis-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /Volumes/VORDB/infisical/redis
+  arcadedb-config:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /Volumes/VORDB/arcadedb/config
+  arcadedb-databases:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /Volumes/VORDB/arcadedb/databases
+  arcadedb-backups:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /Volumes/VORDB/arcadedb/backups
+  arcadedb-log:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /Volumes/VORDB/arcadedb/log
+  arcadedb-replication:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /Volumes/VORDB/arcadedb/replication
